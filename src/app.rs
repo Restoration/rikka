@@ -1,0 +1,825 @@
+use crate::doc::{self, Cell, Doc, Quality, Style};
+use crate::layout::{Dir, Divider, Node, R};
+use crate::templates;
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2,
+};
+use image::RgbaImage;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+const PROXY_MAX: u32 = 2048;
+const THUMB_MAX: u32 = 160;
+const ACCENT: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
+
+const ASPECTS: &[(&str, f32)] = &[
+    ("1:1 正方形", 1.0),
+    ("4:5 Instagram", 4.0 / 5.0),
+    ("3:4 縦", 3.0 / 4.0),
+    ("2:3 縦", 2.0 / 3.0),
+    ("9:16 ストーリー", 9.0 / 16.0),
+    ("4:3 横", 4.0 / 3.0),
+    ("3:2 横", 3.0 / 2.0),
+    ("16:9 ワイド", 16.0 / 9.0),
+];
+
+struct Photo {
+    path: PathBuf,
+    proxy: Arc<RgbaImage>,
+    thumb: TextureHandle,
+    orig: (u32, u32),
+}
+
+enum Msg {
+    Loaded { path: PathBuf, proxy: RgbaImage, orig: (u32, u32), target: Option<usize> },
+    LoadFailed { path: PathBuf, err: String },
+    BatchDone,
+    Exported(Result<PathBuf, String>),
+}
+
+enum Drag {
+    Divider { path: Vec<usize>, index: usize, dir: Dir, avail: f32 },
+    Cell { idx: usize, start: Cell, swapping: bool },
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Format {
+    Png,
+    Jpeg,
+}
+
+pub struct App {
+    doc: Doc,
+    photos: Vec<Photo>,
+    templates: Vec<Node>,
+    template_count: usize,
+    current_template: Option<usize>,
+    aspect_idx: usize,
+
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    loading: usize,
+    exporting: bool,
+    status: String,
+
+    preview: Option<TextureHandle>,
+    preview_size: [usize; 2],
+    dirty: bool,
+
+    selected: Option<usize>,
+    drag: Option<Drag>,
+
+    export_long: u32,
+    export_format: Format,
+    jpeg_quality: u8,
+
+    /// デバッグ用: COLLAGE_SCREENSHOT=path で起動後に画面を保存して終了
+    screenshot: Option<PathBuf>,
+    frames: u32,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::fonts::setup(&cc.egui_ctx);
+        let templates = templates::all();
+        let start = templates.iter().position(|t| t.leaf_count() == 4).unwrap_or(0);
+        let layout = templates[start].clone();
+        let n = layout.leaf_count();
+        let (tx, rx) = channel();
+        let mut app = Self {
+            doc: Doc {
+                layout,
+                cells: vec![Cell::empty(); n],
+                style: Style { aspect: 1.0, spacing: 0.015, margin: 0.015, radius: 0.0, bg: [255, 255, 255, 255] },
+            },
+            photos: Vec::new(),
+            templates,
+            template_count: n,
+            current_template: Some(start),
+            aspect_idx: 0,
+            tx,
+            rx,
+            loading: 0,
+            exporting: false,
+            status: "写真を追加してください (ドラッグ&ドロップ可)".into(),
+            preview: None,
+            preview_size: [0, 0],
+            dirty: true,
+            selected: None,
+            drag: None,
+            export_long: 3000,
+            export_format: Format::Png,
+            jpeg_quality: 92,
+            screenshot: std::env::var_os("COLLAGE_SCREENSHOT").map(PathBuf::from),
+            frames: 0,
+        };
+        // 起動引数で渡された写真を読み込む
+        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        app.load_paths(&cc.egui_ctx, paths, None);
+        app
+    }
+
+    // ---------- 写真の読み込み ----------
+
+    fn load_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, target: Option<usize>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.loading += paths.len();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // 並列にデコードし、選択順に送る (セルへの割り当て順を安定させる)
+            std::thread::scope(|s| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|p| {
+                        s.spawn(move || {
+                            let img = doc::load_oriented(p)?;
+                            let orig = img.dimensions();
+                            let proxy = if orig.0.max(orig.1) > PROXY_MAX {
+                                image::DynamicImage::ImageRgba8(img).thumbnail(PROXY_MAX, PROXY_MAX).into_rgba8()
+                            } else {
+                                img
+                            };
+                            Ok::<_, String>((proxy, orig))
+                        })
+                    })
+                    .collect();
+                for (i, (h, path)) in handles.into_iter().zip(paths.iter()).enumerate() {
+                    let msg = match h.join().unwrap_or_else(|_| Err("decode panicked".into())) {
+                        Ok((proxy, orig)) => Msg::Loaded {
+                            path: path.clone(),
+                            proxy,
+                            orig,
+                            target: if i == 0 { target } else { None },
+                        },
+                        Err(err) => Msg::LoadFailed { path: path.clone(), err },
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Msg::BatchDone);
+            ctx.request_repaint();
+        });
+    }
+
+    fn pick_photos(&mut self, ctx: &egui::Context, target: Option<usize>) {
+        let dlg = rfd::FileDialog::new()
+            .set_title("写真を選択")
+            .add_filter("画像", &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"]);
+        let paths = if target.is_some() { dlg.pick_file().map(|p| vec![p]) } else { dlg.pick_files() };
+        if let Some(paths) = paths {
+            self.load_paths(ctx, paths, target);
+        }
+    }
+
+    fn handle_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Loaded { path, proxy, orig, target } => {
+                    self.loading = self.loading.saturating_sub(1);
+                    let thumb_img = image::DynamicImage::ImageRgba8(proxy.clone()).thumbnail(THUMB_MAX, THUMB_MAX);
+                    let thumb = ctx.load_texture(
+                        format!("thumb-{}", self.photos.len()),
+                        to_color_image(&thumb_img.into_rgba8()),
+                        TextureOptions::LINEAR,
+                    );
+                    let id = self.photos.len();
+                    self.photos.push(Photo { path, proxy: Arc::new(proxy), thumb, orig });
+                    let slot = target
+                        .filter(|&t| t < self.doc.cells.len())
+                        .or_else(|| self.doc.cells.iter().position(|c| c.photo.is_none()));
+                    if let Some(s) = slot {
+                        self.doc.cells[s] = Cell::with_photo(id);
+                        self.dirty = true;
+                    }
+                }
+                Msg::LoadFailed { path, err } => {
+                    self.loading = self.loading.saturating_sub(1);
+                    self.status = format!("読み込み失敗: {} ({err})", file_name(&path));
+                }
+                Msg::BatchDone => {
+                    if self.loading == 0 && !self.status.starts_with("読み込み失敗") {
+                        self.status = format!("写真 {} 枚", self.photos.len());
+                    }
+                }
+                Msg::Exported(res) => {
+                    self.exporting = false;
+                    self.status = match res {
+                        Ok(p) => format!("書き出しました: {}", p.display()),
+                        Err(e) => format!("書き出し失敗: {e}"),
+                    };
+                }
+            }
+        }
+    }
+
+    // ---------- レイアウト操作 ----------
+
+    fn apply_template(&mut self, idx: usize) {
+        let layout = self.templates[idx].clone();
+        let n = layout.leaf_count();
+        // 写真の入ったセルを順番に引き継ぎ、余った枠は未使用の写真で埋める
+        let mut filled: Vec<Cell> = self.doc.cells.iter().copied().filter(|c| c.photo.is_some()).collect();
+        let used: Vec<usize> = filled.iter().filter_map(|c| c.photo).collect();
+        filled.extend((0..self.photos.len()).filter(|p| !used.contains(p)).map(Cell::with_photo));
+        filled.resize(n.max(filled.len()), Cell::empty());
+        filled.truncate(n);
+        self.doc.layout = layout;
+        self.doc.cells = filled;
+        self.current_template = Some(idx);
+        self.selected = None;
+        self.dirty = true;
+    }
+
+    fn assign_photo(&mut self, photo: usize) {
+        let slot = self
+            .selected
+            .or_else(|| self.doc.cells.iter().position(|c| c.photo.is_none()));
+        if let Some(s) = slot {
+            self.doc.cells[s] = Cell::with_photo(photo);
+            self.selected = Some(s);
+            self.dirty = true;
+        }
+    }
+
+    // ---------- 書き出し ----------
+
+    fn export(&mut self, ctx: &egui::Context) {
+        let (default_name, ext) = match self.export_format {
+            Format::Png => ("collage.png", "png"),
+            Format::Jpeg => ("collage.jpg", "jpg"),
+        };
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("コラージュを書き出し")
+            .set_file_name(default_name)
+            .add_filter(if ext == "png" { "PNG" } else { "JPEG" }, &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        let format = match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+            Some(e) if e == "png" => Format::Png,
+            Some(e) if e == "jpg" || e == "jpeg" => Format::Jpeg,
+            _ => {
+                path.set_extension(ext);
+                self.export_format
+            }
+        };
+        let (w, h) = self.export_size();
+        let doc = self.doc.clone();
+        let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).collect();
+        let quality = self.jpeg_quality;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.exporting = true;
+        self.status = format!("書き出し中… ({w}×{h})");
+        std::thread::spawn(move || {
+            let res = export_job(&doc, &paths, w, h, format, quality, &path).map(|_| path);
+            let _ = tx.send(Msg::Exported(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn export_size(&self) -> (u32, u32) {
+        let a = self.doc.style.aspect;
+        let long = self.export_long as f32;
+        if a >= 1.0 { (long as u32, (long / a).round() as u32) } else { ((long * a).round() as u32, long as u32) }
+    }
+
+    // ---------- UI ----------
+
+    fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("レイアウト");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("枚数:");
+            for n in 1..=9 {
+                if ui.selectable_label(self.template_count == n, n.to_string()).clicked() {
+                    self.template_count = n;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let aspect = self.doc.style.aspect;
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            for (i, t) in self.templates.iter().enumerate() {
+                if t.leaf_count() != self.template_count {
+                    continue;
+                }
+                let selected = self.current_template == Some(i);
+                if template_button(ui, t, aspect, selected).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        if let Some(i) = clicked {
+            self.apply_template(i);
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading("写真");
+            if ui.button("＋ 追加").clicked() {
+                self.pick_photos(ctx, None);
+            }
+        });
+        if self.loading > 0 {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("読み込み中… 残り {}", self.loading));
+            });
+        }
+        let used: Vec<usize> = self.doc.cells.iter().filter_map(|c| c.photo).collect();
+        let mut assign = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in self.photos.iter().enumerate() {
+                    let size = Vec2::splat(72.0);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let tex_size = p.thumb.resolution_vec2();
+                    let fit = rect_cover_uv(tex_size, size);
+                    ui.painter().image(p.thumb.id(), rect, fit, Color32::WHITE);
+                    if used.contains(&i) {
+                        ui.painter().circle_filled(rect.right_top() + Vec2::new(-9.0, 9.0), 6.0, ACCENT);
+                    }
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(rect, 2.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                    }
+                    if resp
+                        .on_hover_text(format!("{}\n{}×{}\nクリックで選択中のセルに配置", file_name(&p.path), p.orig.0, p.orig.1))
+                        .clicked()
+                    {
+                        assign = Some(i);
+                    }
+                }
+            });
+        });
+        if let Some(i) = assign {
+            self.assign_photo(i);
+        }
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let before = (self.doc.style.aspect, self.doc.style.spacing, self.doc.style.margin, self.doc.style.radius, self.doc.style.bg);
+
+        ui.heading("キャンバス");
+        egui::ComboBox::from_label("比率")
+            .selected_text(ASPECTS[self.aspect_idx].0)
+            .show_ui(ui, |ui| {
+                for (i, (name, _)) in ASPECTS.iter().enumerate() {
+                    ui.selectable_value(&mut self.aspect_idx, i, *name);
+                }
+            });
+        self.doc.style.aspect = ASPECTS[self.aspect_idx].1;
+
+        ui.add_space(6.0);
+        let mut spacing = self.doc.style.spacing * 1000.0;
+        let mut margin = self.doc.style.margin * 1000.0;
+        let mut radius = self.doc.style.radius * 1000.0;
+        ui.add(egui::Slider::new(&mut spacing, 0.0..=80.0).text("間隔").integer());
+        ui.add(egui::Slider::new(&mut margin, 0.0..=80.0).text("余白").integer());
+        ui.add(egui::Slider::new(&mut radius, 0.0..=150.0).text("角丸").integer());
+        self.doc.style.spacing = spacing / 1000.0;
+        self.doc.style.margin = margin / 1000.0;
+        self.doc.style.radius = radius / 1000.0;
+
+        ui.horizontal(|ui| {
+            ui.label("背景色");
+            let [r, g, b, a] = self.doc.style.bg;
+            let mut c = Color32::from_rgba_unmultiplied(r, g, b, a);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                self.doc.style.bg = c.to_srgba_unmultiplied();
+            }
+            for preset in [Color32::WHITE, Color32::BLACK, Color32::from_rgb(0xf5, 0xf0, 0xe6), Color32::from_rgb(0xfd, 0xe2, 0xe4)] {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                ui.painter().rect(rect, 3.0, preset, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+                if resp.clicked() {
+                    self.doc.style.bg = preset.to_srgba_unmultiplied();
+                }
+            }
+        });
+
+        let after = (self.doc.style.aspect, self.doc.style.spacing, self.doc.style.margin, self.doc.style.radius, self.doc.style.bg);
+        if before != after {
+            self.dirty = true;
+        }
+
+        ui.separator();
+        ui.heading("選択中のセル");
+        match self.selected.filter(|&s| s < self.doc.cells.len()) {
+            None => {
+                ui.label("キャンバス上のセルをクリックで選択");
+            }
+            Some(s) => {
+                let cell = self.doc.cells[s];
+                if let Some(pid) = cell.photo {
+                    ui.label(file_name(&self.photos[pid].path));
+                    let mut zoom = cell.zoom;
+                    if ui.add(egui::Slider::new(&mut zoom, 1.0..=5.0).text("ズーム")).changed() {
+                        self.doc.cells[s].zoom = zoom;
+                        self.dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("位置リセット").clicked() {
+                            self.doc.cells[s] = Cell::with_photo(pid);
+                            self.dirty = true;
+                        }
+                        if ui.button("写真を外す").clicked() {
+                            self.doc.cells[s] = Cell::empty();
+                            self.dirty = true;
+                        }
+                    });
+                }
+                if ui.button("ファイルから配置…").clicked() {
+                    self.pick_photos(ctx, Some(s));
+                }
+            }
+        }
+
+        ui.separator();
+        ui.heading("書き出し");
+        ui.horizontal(|ui| {
+            ui.label("長辺");
+            ui.add(egui::DragValue::new(&mut self.export_long).range(256..=12000).suffix(" px"));
+        });
+        ui.horizontal(|ui| {
+            for v in [1080, 2048, 3000, 4096] {
+                if ui.small_button(v.to_string()).clicked() {
+                    self.export_long = v;
+                }
+            }
+        });
+        let (w, h) = self.export_size();
+        ui.label(format!("出力サイズ: {w} × {h}"));
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.export_format, Format::Png, "PNG");
+            ui.radio_value(&mut self.export_format, Format::Jpeg, "JPEG");
+        });
+        if self.export_format == Format::Jpeg {
+            ui.add(egui::Slider::new(&mut self.jpeg_quality, 50..=100).text("品質"));
+        }
+        ui.add_space(4.0);
+        let can = !self.exporting && self.doc.cells.iter().any(|c| c.photo.is_some());
+        ui.add_enabled_ui(can, |ui| {
+            if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("書き出す…")).clicked() {
+                self.export(ctx);
+            }
+        });
+        if self.exporting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("書き出し中…");
+            });
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let avail = ui.available_rect_before_wrap().shrink(24.0);
+        let aspect = self.doc.style.aspect;
+        let mut size = Vec2::new(avail.width(), avail.width() / aspect);
+        if size.y > avail.height() {
+            size = Vec2::new(avail.height() * aspect, avail.height());
+        }
+        let rect = Rect::from_center_size(avail.center(), size.max(Vec2::splat(1.0)));
+        let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+
+        let geo = self.doc.geometry(rect.min.x, rect.min.y, rect.width(), rect.height());
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let cell_at = |p: Pos2| geo.cells.iter().position(|c| c.contains(p.x, p.y));
+        let divider_at = |p: Pos2| -> Option<&Divider> {
+            const HIT: f32 = 6.0;
+            geo.dividers.iter().find(|d| {
+                let r = d.rect;
+                match d.dir {
+                    Dir::Row => (p.x - (r.x + r.w / 2.0)).abs() <= (r.w / 2.0).max(HIT) && p.y >= r.y && p.y <= r.y + r.h,
+                    Dir::Col => (p.y - (r.y + r.h / 2.0)).abs() <= (r.h / 2.0).max(HIT) && p.x >= r.x && p.x <= r.x + r.w,
+                }
+            })
+        };
+        let hover_div = if self.drag.is_none() && resp.hovered() { pointer.and_then(divider_at).cloned() } else { None };
+
+        // --- 操作 ---
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if let Some(d) = divider_at(p) {
+                    self.drag = Some(Drag::Divider { path: d.path.clone(), index: d.index, dir: d.dir, avail: d.avail });
+                } else if let Some(i) = cell_at(p).filter(|&i| self.doc.cells[i].photo.is_some()) {
+                    self.selected = Some(i);
+                    self.drag = Some(Drag::Cell { idx: i, start: self.doc.cells[i], swapping: false });
+                }
+            }
+        }
+        if resp.dragged() {
+            let delta = resp.drag_delta();
+            match &mut self.drag {
+                Some(Drag::Divider { path, index, dir, avail }) => {
+                    let d = match dir {
+                        Dir::Row => delta.x,
+                        Dir::Col => delta.y,
+                    };
+                    if *avail > 0.0 {
+                        self.doc.layout.drag_divider(path, *index, d / *avail);
+                        self.dirty = true;
+                    }
+                }
+                Some(Drag::Cell { idx, start, swapping }) => {
+                    let idx = *idx;
+                    let r = geo.cells[idx];
+                    let inside = pointer.is_some_and(|p| r.contains(p.x, p.y));
+                    if !inside && !*swapping {
+                        // セルの外へ出たら入れ替えモードに切り替え、位置調整は元に戻す
+                        *swapping = true;
+                        self.doc.cells[idx] = *start;
+                        self.dirty = true;
+                    }
+                    if !*swapping {
+                        if let Some(pid) = self.doc.cells[idx].photo {
+                            let (iw, ih) = dims(&self.photos[pid].proxy);
+                            let c = &mut self.doc.cells[idx];
+                            let (fx, fy) = doc::visible_frac(iw, ih, r.w, r.h, c.zoom);
+                            c.cx = doc::clamp_center(c.cx - delta.x / r.w * fx, fx);
+                            c.cy = doc::clamp_center(c.cy - delta.y / r.h * fy, fy);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(Drag::Cell { idx, swapping: true, .. }) = self.drag {
+                if let Some(t) = pointer.and_then(cell_at).filter(|&t| t != idx) {
+                    self.doc.cells.swap(idx, t);
+                    self.selected = Some(t);
+                    self.dirty = true;
+                }
+            }
+            self.drag = None;
+        }
+        if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                match cell_at(p) {
+                    Some(i) if self.doc.cells[i].photo.is_none() => {
+                        self.selected = Some(i);
+                        self.pick_photos(ctx, Some(i));
+                    }
+                    Some(i) => self.selected = Some(i),
+                    None => self.selected = None,
+                }
+            }
+        }
+        // ホイール / ピンチでズーム (カーソル位置を中心に)
+        if resp.hovered() && self.drag.is_none() {
+            let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.0015).exp();
+            if (factor - 1.0).abs() > 1e-4 {
+                if let Some(p) = pointer {
+                    if let Some(i) = cell_at(p) {
+                        if let Some(pid) = self.doc.cells[i].photo {
+                            let r = geo.cells[i];
+                            let (iw, ih) = dims(&self.photos[pid].proxy);
+                            let c = &mut self.doc.cells[i];
+                            let (fx0, fy0) = doc::visible_frac(iw, ih, r.w, r.h, c.zoom);
+                            let (u, v) = ((p.x - r.x) / r.w - 0.5, (p.y - r.y) / r.h - 0.5);
+                            let (px, py) = (c.cx + u * fx0, c.cy + v * fy0);
+                            c.zoom = (c.zoom * factor).clamp(1.0, 5.0);
+                            let (fx, fy) = doc::visible_frac(iw, ih, r.w, r.h, c.zoom);
+                            c.cx = doc::clamp_center(px - u * fx, fx);
+                            c.cy = doc::clamp_center(py - v * fy, fy);
+                            self.selected = Some(i);
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- カーソル ---
+        let div_for_cursor = match &self.drag {
+            Some(Drag::Divider { dir, .. }) => Some(*dir),
+            _ => hover_div.as_ref().map(|d| d.dir),
+        };
+        match (div_for_cursor, &self.drag) {
+            (Some(Dir::Row), _) => ctx.set_cursor_icon(CursorIcon::ResizeHorizontal),
+            (Some(Dir::Col), _) => ctx.set_cursor_icon(CursorIcon::ResizeVertical),
+            (None, Some(Drag::Cell { swapping: true, .. })) => ctx.set_cursor_icon(CursorIcon::Grabbing),
+            (None, Some(Drag::Cell { .. })) => ctx.set_cursor_icon(CursorIcon::Move),
+            _ => {
+                if resp.hovered() && pointer.and_then(cell_at).is_some() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+            }
+        }
+
+        // --- プレビュー描画 ---
+        let ppp = ctx.pixels_per_point();
+        let px = [(rect.width() * ppp).round() as usize, (rect.height() * ppp).round() as usize];
+        if self.dirty || px != self.preview_size || self.preview.is_none() {
+            let photos = &self.photos;
+            if let Some(pm) = doc::render(&self.doc, px[0] as u32, px[1] as u32, |id| photos.get(id).map(|p| p.proxy.as_ref()), Quality::Preview) {
+                let img = ColorImage::from_rgba_premultiplied(px, pm.data());
+                match &mut self.preview {
+                    Some(t) => t.set(img, TextureOptions::LINEAR),
+                    None => self.preview = Some(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
+                }
+            }
+            self.preview_size = px;
+            self.dirty = false;
+        }
+
+        let painter = ui.painter_at(ui.max_rect());
+        painter.rect_filled(rect.expand(1.0), 0.0, Color32::from_black_alpha(40));
+        painter.add(checker(rect));
+        if let Some(t) = &self.preview {
+            painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+
+        // --- オーバーレイ ---
+        let dropping = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        for (i, (cell, r)) in self.doc.cells.iter().zip(&geo.cells).enumerate() {
+            let rr = to_rect(r);
+            let radius = self.doc.radius_px(rect.width(), rect.height(), r);
+            let cr = CornerRadius::same(radius.min(255.0) as u8);
+            if cell.photo.is_none() {
+                painter.rect_filled(rr, cr, Color32::from_gray(225));
+                painter.text(rr.center(), Align2::CENTER_CENTER, "＋", FontId::proportional((rr.height() * 0.25).clamp(14.0, 40.0)), Color32::from_gray(150));
+            }
+            let hovered_here = pointer.is_some_and(|p| r.contains(p.x, p.y));
+            let swap_target = matches!(self.drag, Some(Drag::Cell { idx, swapping: true, .. }) if idx != i) && hovered_here;
+            if swap_target || (dropping && hovered_here) {
+                painter.rect_filled(rr, cr, ACCENT.gamma_multiply(0.25));
+                painter.rect_stroke(rr, cr, Stroke::new(3.0, ACCENT), StrokeKind::Inside);
+            } else if self.selected == Some(i) {
+                painter.rect_stroke(rr, cr, Stroke::new(2.5, ACCENT), StrokeKind::Inside);
+            }
+            if matches!(self.drag, Some(Drag::Cell { idx, swapping: true, .. }) if idx == i) {
+                painter.rect_filled(rr, cr, Color32::from_white_alpha(140));
+            }
+        }
+        if let Some(d) = &hover_div {
+            let r = d.rect;
+            let c = Pos2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let bar = match d.dir {
+                Dir::Row => Rect::from_center_size(c, Vec2::new(4.0, (r.h * 0.3).clamp(16.0, 60.0))),
+                Dir::Col => Rect::from_center_size(c, Vec2::new((r.w * 0.3).clamp(16.0, 60.0), 4.0)),
+            };
+            painter.rect_filled(bar.expand(1.0), 3.0, Color32::WHITE);
+            painter.rect_filled(bar, 2.0, ACCENT);
+        }
+        if let (Some(Drag::Cell { idx, swapping: true, .. }), Some(p)) = (&self.drag, pointer) {
+            if let Some(pid) = self.doc.cells[*idx].photo {
+                let t = &self.photos[pid].thumb;
+                let s = t.resolution_vec2();
+                let sz = s * (64.0 / s.x.max(s.y));
+                let ghost = Rect::from_center_size(p, sz);
+                painter.image(t.id(), ghost, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(200));
+            }
+        }
+
+        // OS からのドラッグ&ドロップ
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            let target = pointer.and_then(cell_at);
+            self.load_paths(ctx, dropped, target);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_messages(&ctx);
+        self.debug_screenshot(&ctx);
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("ドラッグ: 位置調整 / セル外へドラッグ: 入れ替え / ホイール: ズーム / 境界ドラッグ: サイズ変更");
+                });
+            });
+        });
+        egui::Panel::left("left").resizable(true).default_size(260.0).show(ui, |ui| {
+            self.left_panel(ui, &ctx);
+        });
+        egui::Panel::right("right").resizable(false).exact_size(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.right_panel(ui, &ctx));
+        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_gray(48)))
+            .show(ui, |ui| self.canvas(ui, &ctx));
+    }
+}
+
+fn export_job(doc: &Doc, paths: &[PathBuf], w: u32, h: u32, format: Format, quality: u8, out: &std::path::Path) -> Result<(), String> {
+    use std::collections::HashMap;
+    let mut full: HashMap<usize, RgbaImage> = HashMap::new();
+    for id in doc.cells.iter().filter_map(|c| c.photo) {
+        if !full.contains_key(&id) {
+            full.insert(id, doc::load_oriented(&paths[id])?);
+        }
+    }
+    let pm = doc::render(doc, w, h, |id| full.get(&id), Quality::Export).ok_or("描画に失敗しました")?;
+    let img = doc::to_rgba(&pm);
+    match format {
+        Format::Png => img.save_with_format(out, image::ImageFormat::Png).map_err(|e| e.to_string()),
+        Format::Jpeg => {
+            // JPEG は透過不可なので不透明化
+            let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+            let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), quality);
+            enc.encode_image(&rgb).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn template_button(ui: &mut egui::Ui, t: &Node, aspect: f32, selected: bool) -> egui::Response {
+    let box_size = 52.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size + 8.0), Sense::click());
+    let painter = ui.painter();
+    let bg = if selected {
+        ACCENT.gamma_multiply(0.35)
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    painter.rect_filled(rect, 4.0, bg);
+    let mut s = Vec2::new(box_size, box_size / aspect);
+    if s.y > box_size {
+        s = Vec2::new(box_size * aspect, box_size);
+    }
+    let inner = Rect::from_center_size(rect.center(), s);
+    painter.rect_filled(inner, 1.0, Color32::WHITE);
+    let geo = t.compute(R::new(inner.min.x + 2.0, inner.min.y + 2.0, s.x - 4.0, s.y - 4.0), 2.0);
+    let fill = if selected { ACCENT } else { Color32::from_gray(150) };
+    for c in &geo.cells {
+        painter.rect_filled(to_rect(c), 1.0, fill);
+    }
+    resp
+}
+
+fn to_rect(r: &R) -> Rect {
+    Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h))
+}
+
+fn dims(img: &RgbaImage) -> (f32, f32) {
+    (img.width() as f32, img.height() as f32)
+}
+
+fn to_color_image(img: &RgbaImage) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
+
+/// 正方形サムネイル用に中央を切り出す UV
+fn rect_cover_uv(tex: Vec2, target: Vec2) -> Rect {
+    let (fx, fy) = doc::visible_frac(tex.x, tex.y, target.x, target.y, 1.0);
+    Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(fx, fy))
+}
+
+/// 透過背景が分かるようにチェッカーを敷く
+fn checker(rect: Rect) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let step = 12.0;
+    let (nx, ny) = ((rect.width() / step).ceil() as i32, (rect.height() / step).ceil() as i32);
+    for j in 0..ny {
+        for i in 0..nx {
+            let c = if (i + j) % 2 == 0 { Color32::from_gray(200) } else { Color32::from_gray(235) };
+            let min = rect.min + Vec2::new(i as f32 * step, j as f32 * step);
+            let r = Rect::from_min_max(min, (min + Vec2::splat(step)).min(rect.max));
+            mesh.add_colored_rect(r, c);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl App {
+    fn debug_screenshot(&mut self, ctx: &egui::Context) {
+        self.frames += 1;
+        if self.loading > 0 || self.frames < 30 {
+            ctx.request_repaint();
+            return;
+        }
+        let Some(path) = self.screenshot.take() else { return };
+        let c = ctx.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+            let raw: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+            if let Some(buf) = RgbaImage::from_raw(img.width() as u32, img.height() as u32, raw) {
+                let _ = buf.save(&path);
+            }
+            c.send_viewport_cmd(egui::ViewportCommand::Close);
+            c.request_repaint();
+        })));
+        ctx.request_repaint();
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "collage"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+tiny-skia = "0.12"
+fast_image_resize = { version = "6", features = ["image"] }
+rfd = "0.18"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
