@@ -9,6 +9,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 tiny-skia = "0.12"
 fast_image_resize = { version = "6", features = ["image"] }
 rfd = "0.18"
+winit = { version = "0.30", default-features = false }
 
 [profile.dev]
 opt-level = 1

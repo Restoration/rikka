@@ -616,6 +616,7 @@ dependencies = [
  "image",
  "rfd",
  "tiny-skia 0.12.0",
+ "winit",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@
         wayland
         vulkan-loader
         libx11
+        libxcb
         libxcursor
         libxi
         libxrandr
