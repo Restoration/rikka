@@ -25,12 +25,36 @@ const ASPECTS: &[(&str, f32)] = &[
     ("16:9 ワイド", 16.0 / 9.0),
 ];
 
+#[derive(Clone)]
 struct Photo {
     path: PathBuf,
     proxy: Arc<RgbaImage>,
     thumb: TextureHandle,
     orig: (u32, u32),
 }
+
+/// Undo/Redo で巻き戻す対象。写真は Arc とテクスチャハンドルなので複製は軽い
+#[derive(Clone)]
+struct Snapshot {
+    doc: Doc,
+    photos: Vec<Photo>,
+    current_template: Option<usize>,
+    aspect_idx: usize,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, o: &Self) -> bool {
+        self.doc == o.doc
+            && self.current_template == o.current_template
+            && self.aspect_idx == o.aspect_idx
+            && self.photos.len() == o.photos.len()
+            && self.photos.iter().zip(&o.photos).all(|(a, b)| Arc::ptr_eq(&a.proxy, &b.proxy))
+    }
+}
+
+const HISTORY_MAX: usize = 200;
+/// 連続した変更 (ホイールズームなど) をひとつの履歴にまとめる待ち時間
+const HISTORY_IDLE: f64 = 0.4;
 
 enum Msg {
     Loaded { path: PathBuf, proxy: RgbaImage, orig: (u32, u32), target: Option<usize> },
@@ -71,6 +95,13 @@ pub struct App {
     selected: Option<usize>,
     drag: Option<Drag>,
 
+    /// 履歴に確定済みの状態。現在の状態がこれと違えば未確定の変更がある
+    committed: Option<Snapshot>,
+    /// 前フレームの状態と、それが最後に変わった時刻
+    last_seen: Option<(Snapshot, f64)>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+
     export_long: u32,
     export_format: Format,
     jpeg_quality: u8,
@@ -109,6 +140,10 @@ impl App {
             dirty: true,
             selected: None,
             drag: None,
+            committed: None,
+            last_seen: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
             export_long: 3000,
             export_format: Format::Png,
             jpeg_quality: 92,
@@ -263,6 +298,110 @@ impl App {
         self.drag = None;
         self.dirty = true;
         self.status = format!("写真 {} 枚", self.photos.len());
+    }
+
+    // ---------- Undo / Redo ----------
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            doc: self.doc.clone(),
+            photos: self.photos.clone(),
+            current_template: self.current_template,
+            aspect_idx: self.aspect_idx,
+        }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.doc = s.doc.clone();
+        self.photos = s.photos.clone();
+        self.current_template = s.current_template;
+        self.aspect_idx = s.aspect_idx;
+        self.template_count = self.doc.layout.leaf_count();
+        self.selected = self.selected.filter(|&i| i < self.doc.cells.len());
+        self.drag = None;
+        self.dirty = true;
+        self.last_seen = None;
+        self.committed = Some(s);
+    }
+
+    /// 未確定の変更があれば履歴に積む
+    fn commit_history(&mut self) {
+        let cur = self.snapshot();
+        match &mut self.committed {
+            Some(c) if *c != cur => {
+                self.undo.push(std::mem::replace(c, cur));
+                if self.undo.len() > HISTORY_MAX {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            }
+            Some(_) => {}
+            None => self.committed = Some(cur),
+        }
+    }
+
+    /// 毎フレーム呼ぶ。操作が落ち着いたら変更を履歴に確定する
+    fn track_history(&mut self, ctx: &egui::Context) {
+        let cur = self.snapshot();
+        let Some(committed) = &self.committed else {
+            self.committed = Some(cur);
+            return;
+        };
+        if *committed == cur {
+            self.last_seen = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let changed_at = match &self.last_seen {
+            Some((s, t)) if *s == cur => *t,
+            _ => now,
+        };
+        self.last_seen = Some((cur, changed_at));
+        let busy = self.drag.is_some() || self.loading > 0 || ctx.input(|i| i.pointer.any_down());
+        if !busy && now - changed_at >= HISTORY_IDLE {
+            self.commit_history();
+            self.last_seen = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(HISTORY_IDLE));
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.committed.as_ref().is_some_and(|c| *c != self.snapshot())
+    }
+
+    fn undo(&mut self) {
+        self.commit_history();
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(self.snapshot());
+            self.restore(prev);
+            self.status = "元に戻しました".into();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.commit_history();
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(self.snapshot());
+            self.restore(next);
+            self.status = "やり直しました".into();
+        }
+    }
+
+    fn history_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        if ctx.egui_wants_keyboard_input() || self.drag.is_some() {
+            return;
+        }
+        let redo = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+        });
+        if redo {
+            self.redo();
+        } else if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
+            self.undo();
+        }
     }
 
     // ---------- 書き出し ----------
@@ -762,9 +901,17 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         self.debug_screenshot(&ctx);
+        self.history_shortcuts(&ctx);
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if ui.add_enabled(self.can_undo(), egui::Button::new("元に戻す")).on_hover_text("Ctrl+Z").clicked() {
+                    self.undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("やり直す")).on_hover_text("Ctrl+Shift+Z / Ctrl+Y").clicked() {
+                    self.redo();
+                }
+                ui.separator();
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak("ドラッグ: 位置調整 / セル外へドラッグ: 入れ替え / ホイール: ズーム / 境界ドラッグ: サイズ変更");
@@ -780,6 +927,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(48)))
             .show(ui, |ui| self.canvas(ui, &ctx));
+        self.track_history(&ctx);
     }
 }
 

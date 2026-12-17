@@ -7,7 +7,7 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, Rect, SpreadMode, Transform,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
     pub photo: Option<usize>,
     /// 1.0 = セル全体を覆う最小倍率
@@ -27,7 +27,7 @@ impl Cell {
 }
 
 /// 長さはすべて「キャンバス短辺に対する割合」なので解像度に依存しない
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
     /// 幅 / 高さ
     pub aspect: f32,
@@ -37,7 +37,7 @@ pub struct Style {
     pub bg: [u8; 4],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Doc {
     pub layout: Node,
     pub cells: Vec<Cell>,

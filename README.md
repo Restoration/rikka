@@ -18,6 +18,7 @@ nix develop -c cargo run           # 開発
   ホイール・ピンチでズーム / 境界をドラッグでサイズ変更 /
   ホバーで出る右上の × か Delete キーで写真を外す
 - 右: 比率・間隔・余白・角丸・背景色、書き出し (PNG / JPEG、長辺 px 指定)
+- Ctrl+Z で元に戻す / Ctrl+Shift+Z・Ctrl+Y でやり直す (下部のボタンでも可)
 
 Linux では、ファイルのドラッグ&ドロップを受け取るために X11 (XWayland) で起動する
 (winit 0.30 の Wayland バックエンドが未対応のため)。`COLLAGE_BACKEND=wayland` でネイティブ Wayland に戻せる。
