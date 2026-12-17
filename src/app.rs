@@ -247,6 +247,24 @@ impl App {
         }
     }
 
+    /// 写真を一覧から削除する。使っていたセルは空に戻し、後ろの写真の番号を詰める
+    fn remove_photo(&mut self, pid: usize) {
+        if pid >= self.photos.len() {
+            return;
+        }
+        self.photos.remove(pid);
+        for c in &mut self.doc.cells {
+            match c.photo {
+                Some(p) if p == pid => *c = Cell::empty(),
+                Some(p) if p > pid => c.photo = Some(p - 1),
+                _ => {}
+            }
+        }
+        self.drag = None;
+        self.dirty = true;
+        self.status = format!("写真 {} 枚", self.photos.len());
+    }
+
     // ---------- 書き出し ----------
 
     fn export(&mut self, ctx: &egui::Context) {
@@ -337,6 +355,7 @@ impl App {
         }
         let used: Vec<usize> = self.doc.cells.iter().filter_map(|c| c.photo).collect();
         let mut assign = None;
+        let mut remove = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, p) in self.photos.iter().enumerate() {
@@ -351,17 +370,39 @@ impl App {
                     if resp.hovered() {
                         ui.painter().rect_stroke(rect, 2.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
                     }
-                    if resp
-                        .on_hover_text(format!("{}\n{}×{}\nクリックで選択中のセルに配置", file_name(&p.path), p.orig.0, p.orig.1))
-                        .clicked()
-                    {
-                        assign = Some(i);
+                    // ホバー中は左上に × (一覧から削除) を出す
+                    let close = Rect::from_center_size(rect.left_top() + Vec2::splat(12.0), Vec2::splat(20.0));
+                    if resp.hovered() {
+                        let on_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close.contains(p));
+                        close_badge(ui.painter(), close.center(), 9.0, on_close);
                     }
+                    let resp = resp.on_hover_text(format!(
+                        "{}\n{}×{}\nクリックで選択中のセルに配置 / × か右クリックで一覧から削除",
+                        file_name(&p.path),
+                        p.orig.0,
+                        p.orig.1
+                    ));
+                    if resp.clicked() {
+                        if resp.interact_pointer_pos().is_some_and(|p| close.contains(p)) {
+                            remove = Some(i);
+                        } else {
+                            assign = Some(i);
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("一覧から削除").clicked() {
+                            remove = Some(i);
+                            ui.close();
+                        }
+                    });
                 }
             });
         });
         if let Some(i) = assign {
             self.assign_photo(i);
+        }
+        if let Some(i) = remove {
+            self.remove_photo(i);
         }
     }
 
@@ -507,7 +548,10 @@ impl App {
         // --- 操作 ---
         if resp.drag_started() {
             if let Some(p) = resp.interact_pointer_pos() {
-                if let Some(d) = divider_at(p) {
+                let on_close = cell_at(p).is_some_and(|i| self.doc.cells[i].photo.is_some() && close_rect(&geo.cells[i]).contains(p));
+                if on_close {
+                    // × ボタン上ではドラッグを始めない
+                } else if let Some(d) = divider_at(p) {
                     self.drag = Some(Drag::Divider { path: d.path.clone(), index: d.index, dir: d.dir, avail: d.avail });
                 } else if let Some(i) = cell_at(p).filter(|&i| self.doc.cells[i].photo.is_some()) {
                     self.selected = Some(i);
@@ -565,6 +609,11 @@ impl App {
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 match cell_at(p) {
+                    Some(i) if self.doc.cells[i].photo.is_some() && close_rect(&geo.cells[i]).contains(p) => {
+                        self.doc.cells[i] = Cell::empty();
+                        self.selected = Some(i);
+                        self.dirty = true;
+                    }
                     Some(i) if self.doc.cells[i].photo.is_none() => {
                         self.selected = Some(i);
                         self.pick_photos(ctx, Some(i));
@@ -572,6 +621,14 @@ impl App {
                     Some(i) => self.selected = Some(i),
                     None => self.selected = None,
                 }
+            }
+        }
+        // Delete / Backspace で選択中のセルから写真を外す
+        if let Some(s) = self.selected.filter(|&s| self.doc.cells.get(s).is_some_and(|c| c.photo.is_some())) {
+            let pressed = ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+            if pressed && !ctx.egui_wants_keyboard_input() {
+                self.doc.cells[s] = Cell::empty();
+                self.dirty = true;
             }
         }
         // ホイール / ピンチでズーム (カーソル位置を中心に)
@@ -660,6 +717,15 @@ impl App {
             }
             if matches!(self.drag, Some(Drag::Cell { idx, swapping: true, .. }) if idx == i) {
                 painter.rect_filled(rr, cr, Color32::from_white_alpha(140));
+            }
+        }
+        // 写真の入ったセルにホバー中は右上に × (写真を外す) を出す
+        if resp.hovered() && self.drag.is_none() && hover_div.is_none() {
+            if let Some((p, i)) = pointer.and_then(|p| cell_at(p).map(|i| (p, i))) {
+                if self.doc.cells[i].photo.is_some() {
+                    let c = close_rect(&geo.cells[i]);
+                    close_badge(&painter, c.center(), 11.0, c.contains(p));
+                }
             }
         }
         if let Some(d) = &hover_div {
@@ -763,6 +829,21 @@ fn template_button(ui: &mut egui::Ui, t: &Node, aspect: f32, selected: bool) -> 
         painter.rect_filled(to_rect(c), 1.0, fill);
     }
     resp
+}
+
+/// セル右上の × ボタンの当たり判定
+fn close_rect(r: &R) -> Rect {
+    let s = 26.0_f32.min(r.w).min(r.h);
+    Rect::from_center_size(Pos2::new(r.x + r.w - s / 2.0 - 4.0, r.y + s / 2.0 + 4.0), Vec2::splat(s))
+}
+
+fn close_badge(painter: &egui::Painter, c: Pos2, radius: f32, hot: bool) {
+    let bg = if hot { Color32::from_rgb(0xdc, 0x26, 0x26) } else { Color32::from_black_alpha(170) };
+    painter.circle_filled(c, radius, bg);
+    let d = radius * 0.38;
+    let stroke = Stroke::new(1.8, Color32::WHITE);
+    painter.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], stroke);
+    painter.line_segment([c + Vec2::new(-d, d), c + Vec2::new(d, -d)], stroke);
 }
 
 fn to_rect(r: &R) -> Rect {
