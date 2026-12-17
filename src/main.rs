@@ -1,6 +1,7 @@
 mod app;
 mod doc;
 mod fonts;
+mod i18n;
 mod layout;
 mod templates;
 
@@ -19,8 +20,8 @@ fn main() -> eframe::Result {
     eframe::run_native("Rikka", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
 
-/// winit 0.30 の Wayland バックエンドはファイルのドラッグ&ドロップを受け取れないため、
-/// X11 (XWayland) が使えるならそちらで起動する。`RIKKA_BACKEND=wayland` で無効化できる。
+/// winit 0.30's Wayland backend cannot receive file drag-and-drop, so start on X11 (XWayland)
+/// when it is available. `RIKKA_BACKEND=wayland` turns this off.
 #[cfg(target_os = "linux")]
 fn prefer_x11() -> Option<eframe::EventLoopBuilderHook> {
     use winit::platform::x11::EventLoopBuilderExtX11;

@@ -1,4 +1,4 @@
-//! 組み込みレイアウトテンプレート
+//! Built-in layout templates
 
 use crate::layout::{Dir, Node};
 
@@ -25,20 +25,20 @@ pub fn colw(w: &[f32], c: Vec<Node>) -> Node {
     split(Dir::Col, w, c)
 }
 
-/// n 枚を横に並べた行
+/// A row of n cells side by side
 pub fn rown(n: usize) -> Node {
     row((0..n).map(|_| l()).collect())
 }
-/// n 枚を縦に積んだ列
+/// A column of n stacked cells
 pub fn coln(n: usize) -> Node {
     col((0..n).map(|_| l()).collect())
 }
-/// cols x rows のグリッド
+/// A cols x rows grid
 pub fn grid(cols: usize, rows: usize) -> Node {
     col((0..rows).map(|_| rown(cols)).collect())
 }
 
-/// 大きい1枚 + 右に2枚 の塊 (L字レイアウトの上部)
+/// One large cell with two on its right (top part of the L-shaped layouts)
 fn big_with_two() -> Node {
     roww(&[2.0, 1.0], vec![l(), coln(2)])
 }

@@ -1,4 +1,5 @@
 use crate::doc::{self, Cell, Doc, Quality, Style};
+use crate::i18n::{Lang, Status};
 use crate::layout::{Dir, Divider, Node, R};
 use crate::templates;
 use eframe::egui::{
@@ -14,16 +15,8 @@ const PROXY_MAX: u32 = 2048;
 const THUMB_MAX: u32 = 160;
 const ACCENT: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
 
-const ASPECTS: &[(&str, f32)] = &[
-    ("1:1 正方形", 1.0),
-    ("4:5 Instagram", 4.0 / 5.0),
-    ("3:4 縦", 3.0 / 4.0),
-    ("2:3 縦", 2.0 / 3.0),
-    ("9:16 ストーリー", 9.0 / 16.0),
-    ("4:3 横", 4.0 / 3.0),
-    ("3:2 横", 3.0 / 2.0),
-    ("16:9 ワイド", 16.0 / 9.0),
-];
+/// Canvas aspect ratios (width / height). Names are in `i18n::Tr::aspects`, in the same order
+const ASPECTS: [f32; 8] = [1.0, 4.0 / 5.0, 3.0 / 4.0, 2.0 / 3.0, 9.0 / 16.0, 4.0 / 3.0, 3.0 / 2.0, 16.0 / 9.0];
 
 #[derive(Clone)]
 struct Photo {
@@ -33,7 +26,7 @@ struct Photo {
     orig: (u32, u32),
 }
 
-/// Undo/Redo で巻き戻す対象。写真は Arc とテクスチャハンドルなので複製は軽い
+/// State restored by undo/redo. Photos are Arcs and texture handles, so cloning is cheap
 #[derive(Clone)]
 struct Snapshot {
     doc: Doc,
@@ -53,7 +46,7 @@ impl PartialEq for Snapshot {
 }
 
 const HISTORY_MAX: usize = 200;
-/// 連続した変更 (ホイールズームなど) をひとつの履歴にまとめる待ち時間
+/// Idle time after which a run of changes (e.g. wheel zoom) becomes one history entry
 const HISTORY_IDLE: f64 = 0.4;
 
 enum Msg {
@@ -86,7 +79,8 @@ pub struct App {
     rx: Receiver<Msg>,
     loading: usize,
     exporting: bool,
-    status: String,
+    status: Status,
+    lang: Lang,
 
     preview: Option<TextureHandle>,
     preview_size: [usize; 2],
@@ -95,9 +89,9 @@ pub struct App {
     selected: Option<usize>,
     drag: Option<Drag>,
 
-    /// 履歴に確定済みの状態。現在の状態がこれと違えば未確定の変更がある
+    /// State already committed to history. If the current state differs, there are uncommitted changes
     committed: Option<Snapshot>,
-    /// 前フレームの状態と、それが最後に変わった時刻
+    /// State as of the previous frame, and when it last changed
     last_seen: Option<(Snapshot, f64)>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -106,7 +100,7 @@ pub struct App {
     export_format: Format,
     jpeg_quality: u8,
 
-    /// デバッグ用: RIKKA_SCREENSHOT=path で起動後に画面を保存して終了
+    /// For debugging: RIKKA_SCREENSHOT=path saves a screenshot after startup and exits
     screenshot: Option<PathBuf>,
     frames: u32,
 }
@@ -134,7 +128,8 @@ impl App {
             rx,
             loading: 0,
             exporting: false,
-            status: "写真を追加してください (ドラッグ&ドロップ可)".into(),
+            status: Status::Welcome,
+            lang: Lang::load(),
             preview: None,
             preview_size: [0, 0],
             dirty: true,
@@ -150,13 +145,13 @@ impl App {
             screenshot: std::env::var_os("RIKKA_SCREENSHOT").map(PathBuf::from),
             frames: 0,
         };
-        // 起動引数で渡された写真を読み込む
+        // Load photos passed as command-line arguments
         let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         app.load_paths(&cc.egui_ctx, paths, None);
         app
     }
 
-    // ---------- 写真の読み込み ----------
+    // ---------- Loading photos ----------
 
     fn load_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, target: Option<usize>) {
         if paths.is_empty() {
@@ -166,7 +161,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // 並列にデコードし、選択順に送る (セルへの割り当て順を安定させる)
+            // Decode in parallel but send in selection order, so cell assignment is stable
             std::thread::scope(|s| {
                 let handles: Vec<_> = paths
                     .iter()
@@ -203,9 +198,10 @@ impl App {
     }
 
     fn pick_photos(&mut self, ctx: &egui::Context, target: Option<usize>) {
+        let t = self.lang.t();
         let dlg = rfd::FileDialog::new()
-            .set_title("写真を選択")
-            .add_filter("画像", &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"]);
+            .set_title(t.dlg_pick)
+            .add_filter(t.dlg_images, &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"]);
         let paths = if target.is_some() { dlg.pick_file().map(|p| vec![p]) } else { dlg.pick_files() };
         if let Some(paths) = paths {
             self.load_paths(ctx, paths, target);
@@ -235,30 +231,30 @@ impl App {
                 }
                 Msg::LoadFailed { path, err } => {
                     self.loading = self.loading.saturating_sub(1);
-                    self.status = format!("読み込み失敗: {} ({err})", file_name(&path));
+                    self.status = Status::LoadFailed { name: file_name(&path), err };
                 }
                 Msg::BatchDone => {
-                    if self.loading == 0 && !self.status.starts_with("読み込み失敗") {
-                        self.status = format!("写真 {} 枚", self.photos.len());
+                    if self.loading == 0 && !matches!(self.status, Status::LoadFailed { .. }) {
+                        self.status = Status::PhotoCount(self.photos.len());
                     }
                 }
                 Msg::Exported(res) => {
                     self.exporting = false;
                     self.status = match res {
-                        Ok(p) => format!("書き出しました: {}", p.display()),
-                        Err(e) => format!("書き出し失敗: {e}"),
+                        Ok(p) => Status::Exported(p),
+                        Err(e) => Status::ExportFailed(e),
                     };
                 }
             }
         }
     }
 
-    // ---------- レイアウト操作 ----------
+    // ---------- Layout ----------
 
     fn apply_template(&mut self, idx: usize) {
         let layout = self.templates[idx].clone();
         let n = layout.leaf_count();
-        // 写真の入ったセルを順番に引き継ぎ、余った枠は未使用の写真で埋める
+        // Carry over filled cells in order, then fill what's left with unused photos
         let mut filled: Vec<Cell> = self.doc.cells.iter().copied().filter(|c| c.photo.is_some()).collect();
         let used: Vec<usize> = filled.iter().filter_map(|c| c.photo).collect();
         filled.extend((0..self.photos.len()).filter(|p| !used.contains(p)).map(Cell::with_photo));
@@ -282,7 +278,7 @@ impl App {
         }
     }
 
-    /// 写真を一覧から削除する。使っていたセルは空に戻し、後ろの写真の番号を詰める
+    /// Remove a photo from the list. Cells using it become empty and later photo ids shift down
     fn remove_photo(&mut self, pid: usize) {
         if pid >= self.photos.len() {
             return;
@@ -297,7 +293,7 @@ impl App {
         }
         self.drag = None;
         self.dirty = true;
-        self.status = format!("写真 {} 枚", self.photos.len());
+        self.status = Status::PhotoCount(self.photos.len());
     }
 
     // ---------- Undo / Redo ----------
@@ -324,7 +320,7 @@ impl App {
         self.committed = Some(s);
     }
 
-    /// 未確定の変更があれば履歴に積む
+    /// Push any uncommitted change onto the history
     fn commit_history(&mut self) {
         let cur = self.snapshot();
         match &mut self.committed {
@@ -340,7 +336,7 @@ impl App {
         }
     }
 
-    /// 毎フレーム呼ぶ。操作が落ち着いたら変更を履歴に確定する
+    /// Called every frame. Commits changes to history once the interaction settles
     fn track_history(&mut self, ctx: &egui::Context) {
         let cur = self.snapshot();
         let Some(committed) = &self.committed else {
@@ -375,7 +371,7 @@ impl App {
         if let Some(prev) = self.undo.pop() {
             self.redo.push(self.snapshot());
             self.restore(prev);
-            self.status = "元に戻しました".into();
+            self.status = Status::Undone;
         }
     }
 
@@ -384,7 +380,7 @@ impl App {
         if let Some(next) = self.redo.pop() {
             self.undo.push(self.snapshot());
             self.restore(next);
-            self.status = "やり直しました".into();
+            self.status = Status::Redone;
         }
     }
 
@@ -404,7 +400,7 @@ impl App {
         }
     }
 
-    // ---------- 書き出し ----------
+    // ---------- Export ----------
 
     fn export(&mut self, ctx: &egui::Context) {
         let (default_name, ext) = match self.export_format {
@@ -412,7 +408,7 @@ impl App {
             Format::Jpeg => ("collage.jpg", "jpg"),
         };
         let Some(mut path) = rfd::FileDialog::new()
-            .set_title("コラージュを書き出し")
+            .set_title(self.lang.t().dlg_export)
             .set_file_name(default_name)
             .add_filter(if ext == "png" { "PNG" } else { "JPEG" }, &[ext])
             .save_file()
@@ -434,7 +430,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.exporting = true;
-        self.status = format!("書き出し中… ({w}×{h})");
+        self.status = Status::Exporting(w, h);
         std::thread::spawn(move || {
             let res = export_job(&doc, &paths, w, h, format, quality, &path).map(|_| path);
             let _ = tx.send(Msg::Exported(res));
@@ -451,9 +447,10 @@ impl App {
     // ---------- UI ----------
 
     fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("レイアウト");
+        let t = self.lang.t();
+        ui.heading(t.layout);
         ui.horizontal_wrapped(|ui| {
-            ui.label("枚数:");
+            ui.label(t.count);
             for n in 1..=9 {
                 if ui.selectable_label(self.template_count == n, n.to_string()).clicked() {
                     self.template_count = n;
@@ -481,15 +478,15 @@ impl App {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.heading("写真");
-            if ui.button("＋ 追加").clicked() {
+            ui.heading(t.photos);
+            if ui.button(t.add).clicked() {
                 self.pick_photos(ctx, None);
             }
         });
         if self.loading > 0 {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("読み込み中… 残り {}", self.loading));
+                ui.label(self.lang.loading(self.loading));
             });
         }
         let used: Vec<usize> = self.doc.cells.iter().filter_map(|c| c.photo).collect();
@@ -509,18 +506,13 @@ impl App {
                     if resp.hovered() {
                         ui.painter().rect_stroke(rect, 2.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
                     }
-                    // ホバー中は左上に × (一覧から削除) を出す
+                    // While hovered, show a × (remove from list) at the top left
                     let close = Rect::from_center_size(rect.left_top() + Vec2::splat(12.0), Vec2::splat(20.0));
                     if resp.hovered() {
                         let on_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close.contains(p));
                         close_badge(ui.painter(), close.center(), 9.0, on_close);
                     }
-                    let resp = resp.on_hover_text(format!(
-                        "{}\n{}×{}\nクリックで選択中のセルに配置 / × か右クリックで一覧から削除",
-                        file_name(&p.path),
-                        p.orig.0,
-                        p.orig.1
-                    ));
+                    let resp = resp.on_hover_text(self.lang.thumb_tooltip(&file_name(&p.path), p.orig.0, p.orig.1));
                     if resp.clicked() {
                         if resp.interact_pointer_pos().is_some_and(|p| close.contains(p)) {
                             remove = Some(i);
@@ -529,7 +521,7 @@ impl App {
                         }
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("一覧から削除").clicked() {
+                        if ui.button(t.remove_from_list).clicked() {
                             remove = Some(i);
                             ui.close();
                         }
@@ -548,29 +540,30 @@ impl App {
     fn right_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let before = (self.doc.style.aspect, self.doc.style.spacing, self.doc.style.margin, self.doc.style.radius, self.doc.style.bg);
 
-        ui.heading("キャンバス");
-        egui::ComboBox::from_label("比率")
-            .selected_text(ASPECTS[self.aspect_idx].0)
+        let t = self.lang.t();
+        ui.heading(t.canvas);
+        egui::ComboBox::from_label(t.aspect)
+            .selected_text(t.aspects[self.aspect_idx])
             .show_ui(ui, |ui| {
-                for (i, (name, _)) in ASPECTS.iter().enumerate() {
+                for (i, name) in t.aspects.iter().enumerate() {
                     ui.selectable_value(&mut self.aspect_idx, i, *name);
                 }
             });
-        self.doc.style.aspect = ASPECTS[self.aspect_idx].1;
+        self.doc.style.aspect = ASPECTS[self.aspect_idx];
 
         ui.add_space(6.0);
         let mut spacing = self.doc.style.spacing * 1000.0;
         let mut margin = self.doc.style.margin * 1000.0;
         let mut radius = self.doc.style.radius * 1000.0;
-        ui.add(egui::Slider::new(&mut spacing, 0.0..=80.0).text("間隔").integer());
-        ui.add(egui::Slider::new(&mut margin, 0.0..=80.0).text("余白").integer());
-        ui.add(egui::Slider::new(&mut radius, 0.0..=150.0).text("角丸").integer());
+        ui.add(egui::Slider::new(&mut spacing, 0.0..=80.0).text(t.spacing).integer());
+        ui.add(egui::Slider::new(&mut margin, 0.0..=80.0).text(t.margin).integer());
+        ui.add(egui::Slider::new(&mut radius, 0.0..=150.0).text(t.radius).integer());
         self.doc.style.spacing = spacing / 1000.0;
         self.doc.style.margin = margin / 1000.0;
         self.doc.style.radius = radius / 1000.0;
 
         ui.horizontal(|ui| {
-            ui.label("背景色");
+            ui.label(t.background);
             let [r, g, b, a] = self.doc.style.bg;
             let mut c = Color32::from_rgba_unmultiplied(r, g, b, a);
             if ui.color_edit_button_srgba(&mut c).changed() {
@@ -591,41 +584,41 @@ impl App {
         }
 
         ui.separator();
-        ui.heading("選択中のセル");
+        ui.heading(t.selected_cell);
         match self.selected.filter(|&s| s < self.doc.cells.len()) {
             None => {
-                ui.label("キャンバス上のセルをクリックで選択");
+                ui.label(t.select_hint);
             }
             Some(s) => {
                 let cell = self.doc.cells[s];
                 if let Some(pid) = cell.photo {
                     ui.label(file_name(&self.photos[pid].path));
                     let mut zoom = cell.zoom;
-                    if ui.add(egui::Slider::new(&mut zoom, 1.0..=5.0).text("ズーム")).changed() {
+                    if ui.add(egui::Slider::new(&mut zoom, 1.0..=5.0).text(t.zoom)).changed() {
                         self.doc.cells[s].zoom = zoom;
                         self.dirty = true;
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("位置リセット").clicked() {
+                        if ui.button(t.reset_position).clicked() {
                             self.doc.cells[s] = Cell::with_photo(pid);
                             self.dirty = true;
                         }
-                        if ui.button("写真を外す").clicked() {
+                        if ui.button(t.remove_photo).clicked() {
                             self.doc.cells[s] = Cell::empty();
                             self.dirty = true;
                         }
                     });
                 }
-                if ui.button("ファイルから配置…").clicked() {
+                if ui.button(t.place_from_file).clicked() {
                     self.pick_photos(ctx, Some(s));
                 }
             }
         }
 
         ui.separator();
-        ui.heading("書き出し");
+        ui.heading(t.export);
         ui.horizontal(|ui| {
-            ui.label("長辺");
+            ui.label(t.long_side);
             ui.add(egui::DragValue::new(&mut self.export_long).range(256..=12000).suffix(" px"));
         });
         ui.horizontal(|ui| {
@@ -636,25 +629,25 @@ impl App {
             }
         });
         let (w, h) = self.export_size();
-        ui.label(format!("出力サイズ: {w} × {h}"));
+        ui.label(self.lang.output_size(w, h));
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.export_format, Format::Png, "PNG");
             ui.radio_value(&mut self.export_format, Format::Jpeg, "JPEG");
         });
         if self.export_format == Format::Jpeg {
-            ui.add(egui::Slider::new(&mut self.jpeg_quality, 50..=100).text("品質"));
+            ui.add(egui::Slider::new(&mut self.jpeg_quality, 50..=100).text(t.quality));
         }
         ui.add_space(4.0);
         let can = !self.exporting && self.doc.cells.iter().any(|c| c.photo.is_some());
         ui.add_enabled_ui(can, |ui| {
-            if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("書き出す…")).clicked() {
+            if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(t.export_button)).clicked() {
                 self.export(ctx);
             }
         });
         if self.exporting {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("書き出し中…");
+                ui.label(t.exporting);
             });
         }
     }
@@ -684,12 +677,12 @@ impl App {
         };
         let hover_div = if self.drag.is_none() && resp.hovered() { pointer.and_then(divider_at).cloned() } else { None };
 
-        // --- 操作 ---
+        // --- Interaction ---
         if resp.drag_started() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let on_close = cell_at(p).is_some_and(|i| self.doc.cells[i].photo.is_some() && close_rect(&geo.cells[i]).contains(p));
                 if on_close {
-                    // × ボタン上ではドラッグを始めない
+                    // Don't start a drag on the × button
                 } else if let Some(d) = divider_at(p) {
                     self.drag = Some(Drag::Divider { path: d.path.clone(), index: d.index, dir: d.dir, avail: d.avail });
                 } else if let Some(i) = cell_at(p).filter(|&i| self.doc.cells[i].photo.is_some()) {
@@ -716,7 +709,7 @@ impl App {
                     let r = geo.cells[idx];
                     let inside = pointer.is_some_and(|p| r.contains(p.x, p.y));
                     if !inside && !*swapping {
-                        // セルの外へ出たら入れ替えモードに切り替え、位置調整は元に戻す
+                        // Leaving the cell switches to swap mode and reverts the position change
                         *swapping = true;
                         self.doc.cells[idx] = *start;
                         self.dirty = true;
@@ -762,7 +755,7 @@ impl App {
                 }
             }
         }
-        // Delete / Backspace で選択中のセルから写真を外す
+        // Delete / Backspace removes the photo from the selected cell
         if let Some(s) = self.selected.filter(|&s| self.doc.cells.get(s).is_some_and(|c| c.photo.is_some())) {
             let pressed = ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
             if pressed && !ctx.egui_wants_keyboard_input() {
@@ -770,7 +763,7 @@ impl App {
                 self.dirty = true;
             }
         }
-        // ホイール / ピンチでズーム (カーソル位置を中心に)
+        // Wheel / pinch zooms around the cursor
         if resp.hovered() && self.drag.is_none() {
             let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let factor = pinch * (scroll * 0.0015).exp();
@@ -796,7 +789,7 @@ impl App {
             }
         }
 
-        // --- カーソル ---
+        // --- Cursor ---
         let div_for_cursor = match &self.drag {
             Some(Drag::Divider { dir, .. }) => Some(*dir),
             _ => hover_div.as_ref().map(|d| d.dir),
@@ -813,7 +806,7 @@ impl App {
             }
         }
 
-        // --- プレビュー描画 ---
+        // --- Preview ---
         let ppp = ctx.pixels_per_point();
         let px = [(rect.width() * ppp).round() as usize, (rect.height() * ppp).round() as usize];
         if self.dirty || px != self.preview_size || self.preview.is_none() {
@@ -836,7 +829,7 @@ impl App {
             painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
 
-        // --- オーバーレイ ---
+        // --- Overlays ---
         let dropping = ctx.input(|i| !i.raw.hovered_files.is_empty());
         for (i, (cell, r)) in self.doc.cells.iter().zip(&geo.cells).enumerate() {
             let rr = to_rect(r);
@@ -844,7 +837,7 @@ impl App {
             let cr = CornerRadius::same(radius.min(255.0) as u8);
             if cell.photo.is_none() {
                 painter.rect_filled(rr, cr, Color32::from_gray(225));
-                painter.text(rr.center(), Align2::CENTER_CENTER, "＋", FontId::proportional((rr.height() * 0.25).clamp(14.0, 40.0)), Color32::from_gray(150));
+                painter.text(rr.center(), Align2::CENTER_CENTER, "+", FontId::proportional((rr.height() * 0.25).clamp(14.0, 40.0)), Color32::from_gray(150));
             }
             let hovered_here = pointer.is_some_and(|p| r.contains(p.x, p.y));
             let swap_target = matches!(self.drag, Some(Drag::Cell { idx, swapping: true, .. }) if idx != i) && hovered_here;
@@ -858,7 +851,7 @@ impl App {
                 painter.rect_filled(rr, cr, Color32::from_white_alpha(140));
             }
         }
-        // 写真の入ったセルにホバー中は右上に × (写真を外す) を出す
+        // While hovering a filled cell, show a × (remove photo) at the top right
         if resp.hovered() && self.drag.is_none() && hover_div.is_none() {
             if let Some((p, i)) = pointer.and_then(|p| cell_at(p).map(|i| (p, i))) {
                 if self.doc.cells[i].photo.is_some() {
@@ -887,7 +880,7 @@ impl App {
             }
         }
 
-        // OS からのドラッグ&ドロップ
+        // Drag and drop from the OS
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() {
             let target = pointer.and_then(cell_at);
@@ -903,18 +896,29 @@ impl eframe::App for App {
         self.debug_screenshot(&ctx);
         self.history_shortcuts(&ctx);
 
+        let t = self.lang.t();
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.add_enabled(self.can_undo(), egui::Button::new("元に戻す")).on_hover_text("Ctrl+Z").clicked() {
+                if ui.add_enabled(self.can_undo(), egui::Button::new(t.undo)).on_hover_text("Ctrl+Z").clicked() {
                     self.undo();
                 }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("やり直す")).on_hover_text("Ctrl+Shift+Z / Ctrl+Y").clicked() {
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new(t.redo)).on_hover_text("Ctrl+Shift+Z / Ctrl+Y").clicked() {
                     self.redo();
                 }
                 ui.separator();
-                ui.label(&self.status);
+                ui.label(self.status.text(self.lang));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("ドラッグ: 位置調整 / セル外へドラッグ: 入れ替え / ホイール: ズーム / 境界ドラッグ: サイズ変更");
+                    let mut lang = self.lang;
+                    egui::ComboBox::from_id_salt("lang").selected_text(lang.name()).show_ui(ui, |ui| {
+                        for l in Lang::ALL {
+                            ui.selectable_value(&mut lang, l, l.name());
+                        }
+                    });
+                    if lang != self.lang {
+                        self.lang = lang;
+                        lang.save();
+                    }
+                    ui.weak(t.hint);
                 });
             });
         });
@@ -939,12 +943,12 @@ fn export_job(doc: &Doc, paths: &[PathBuf], w: u32, h: u32, format: Format, qual
             full.insert(id, doc::load_oriented(&paths[id])?);
         }
     }
-    let pm = doc::render(doc, w, h, |id| full.get(&id), Quality::Export).ok_or("描画に失敗しました")?;
+    let pm = doc::render(doc, w, h, |id| full.get(&id), Quality::Export).ok_or("render failed")?;
     let img = doc::to_rgba(&pm);
     match format {
         Format::Png => img.save_with_format(out, image::ImageFormat::Png).map_err(|e| e.to_string()),
         Format::Jpeg => {
-            // JPEG は透過不可なので不透明化
+            // JPEG has no alpha, so flatten to opaque
             let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
             let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), quality);
@@ -979,7 +983,7 @@ fn template_button(ui: &mut egui::Ui, t: &Node, aspect: f32, selected: bool) -> 
     resp
 }
 
-/// セル右上の × ボタンの当たり判定
+/// Hit area of the × button at a cell's top right
 fn close_rect(r: &R) -> Rect {
     let s = 26.0_f32.min(r.w).min(r.h);
     Rect::from_center_size(Pos2::new(r.x + r.w - s / 2.0 - 4.0, r.y + s / 2.0 + 4.0), Vec2::splat(s))
@@ -1006,13 +1010,13 @@ fn to_color_image(img: &RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
-/// 正方形サムネイル用に中央を切り出す UV
+/// UV rect that crops the center for a square thumbnail
 fn rect_cover_uv(tex: Vec2, target: Vec2) -> Rect {
     let (fx, fy) = doc::visible_frac(tex.x, tex.y, target.x, target.y, 1.0);
     Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(fx, fy))
 }
 
-/// 透過背景が分かるようにチェッカーを敷く
+/// Checkerboard that makes a transparent background visible
 fn checker(rect: Rect) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     let step = 12.0;

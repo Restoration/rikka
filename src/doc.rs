@@ -1,4 +1,4 @@
-//! コラージュ文書モデルと、プレビュー/書き出し共通の描画処理
+//! Collage document model and the rendering shared by preview and export
 
 use crate::layout::{Computed, Node, R};
 use fast_image_resize::{self as fir, images::Image, PixelType, ResizeAlg, ResizeOptions, Resizer};
@@ -10,9 +10,9 @@ use tiny_skia::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
     pub photo: Option<usize>,
-    /// 1.0 = セル全体を覆う最小倍率
+    /// 1.0 = the smallest scale that covers the whole cell
     pub zoom: f32,
-    /// 表示中心 (画像内の正規化座標 0..1)
+    /// Center of the visible area (normalized image coordinates, 0..1)
     pub cx: f32,
     pub cy: f32,
 }
@@ -26,10 +26,10 @@ impl Cell {
     }
 }
 
-/// 長さはすべて「キャンバス短辺に対する割合」なので解像度に依存しない
+/// All lengths are fractions of the canvas's shorter side, so they are resolution independent
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
-    /// 幅 / 高さ
+    /// Width / height
     pub aspect: f32,
     pub spacing: f32,
     pub margin: f32,
@@ -45,7 +45,7 @@ pub struct Doc {
 }
 
 impl Doc {
-    /// w x h の領域に置いたときのセル・仕切りの位置
+    /// Cell and divider positions when laid out in a w x h area
     pub fn geometry(&self, x: f32, y: f32, w: f32, h: f32) -> Computed {
         let short = w.min(h);
         let m = self.style.margin * short;
@@ -53,13 +53,13 @@ impl Doc {
         self.layout.compute(outer, self.style.spacing * short)
     }
 
-    /// セル内の角丸半径 (ピクセル)
+    /// Corner radius of a cell, in pixels
     pub fn radius_px(&self, w: f32, h: f32, cell: &R) -> f32 {
         (self.style.radius * w.min(h)).min(cell.w / 2.0).min(cell.h / 2.0).max(0.0)
     }
 }
 
-/// 画像 (iw x ih) をセル (cw x ch) に cover 表示したとき、見えている範囲の割合
+/// Fraction of an image (iw x ih) that is visible when it covers a cell (cw x ch)
 pub fn visible_frac(iw: f32, ih: f32, cw: f32, ch: f32, zoom: f32) -> (f32, f32) {
     if iw <= 0.0 || ih <= 0.0 || cw <= 0.0 || ch <= 0.0 {
         return (1.0, 1.0);
@@ -68,7 +68,7 @@ pub fn visible_frac(iw: f32, ih: f32, cw: f32, ch: f32, zoom: f32) -> (f32, f32)
     (((cw / scale) / iw).min(1.0), ((ch / scale) / ih).min(1.0))
 }
 
-/// 表示中心が画像外にはみ出さないよう補正
+/// Clamp the center so the visible area stays inside the image
 pub fn clamp_center(c: f32, frac: f32) -> f32 {
     let half = frac / 2.0;
     if half >= 0.5 { 0.5 } else { c.clamp(half, 1.0 - half) }
@@ -101,7 +101,7 @@ pub enum Quality {
     Export,
 }
 
-/// コラージュを w x h ピクセルで描画する。`photo(id)` は写真の画素 (プロキシでも原寸でもよい)
+/// Render the collage at w x h pixels. `photo(id)` returns a photo's pixels (proxy or full size)
 pub fn render<'a>(doc: &Doc, w: u32, h: u32, photo: impl Fn(usize) -> Option<&'a RgbaImage>, q: Quality) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
     let [r, g, b, a] = doc.style.bg;
@@ -117,7 +117,7 @@ pub fn render<'a>(doc: &Doc, w: u32, h: u32, photo: impl Fn(usize) -> Option<&'a
 
     for (cell, rect) in doc.cells.iter().zip(&geo.cells) {
         let Some(img) = cell.photo.and_then(&photo) else { continue };
-        // 継ぎ目がにじまないよう整数ピクセルに揃える
+        // Snap to whole pixels so seams don't blur
         let x0 = rect.x.round();
         let y0 = rect.y.round();
         let cw = ((rect.x + rect.w).round() - x0) as u32;
@@ -173,7 +173,7 @@ fn premultiply(data: &mut [u8]) {
     }
 }
 
-/// 乗算済み Pixmap → 通常の RGBA 画像
+/// Premultiplied Pixmap -> straight RGBA image
 pub fn to_rgba(pm: &Pixmap) -> RgbaImage {
     let mut out = Vec::with_capacity(pm.data().len());
     for p in pm.pixels() {
@@ -183,7 +183,7 @@ pub fn to_rgba(pm: &Pixmap) -> RgbaImage {
     RgbaImage::from_raw(pm.width(), pm.height(), out).expect("size matches")
 }
 
-/// EXIF の回転を反映して画像を読み込む
+/// Load an image, applying its EXIF orientation
 pub fn load_oriented(path: &std::path::Path) -> Result<RgbaImage, String> {
     use image::{DynamicImage, ImageDecoder, ImageReader};
     let reader = ImageReader::open(path)
@@ -214,14 +214,14 @@ mod tests {
         };
         let pm = render(&doc, 200, 100, |_| Some(&img), Quality::Export).unwrap();
         let out = to_rgba(&pm);
-        assert_eq!(out.get_pixel(20, 50).0, [255, 0, 0, 255]); // 写真
-        assert_eq!(out.get_pixel(150, 50).0, [0, 0, 255, 255]); // 空セル = 背景
-        assert_eq!(out.get_pixel(100, 50).0, [0, 0, 255, 255]); // 隙間
+        assert_eq!(out.get_pixel(20, 50).0, [255, 0, 0, 255]); // photo
+        assert_eq!(out.get_pixel(150, 50).0, [0, 0, 255, 255]); // empty cell = background
+        assert_eq!(out.get_pixel(100, 50).0, [0, 0, 255, 255]); // gap
     }
 
     #[test]
     fn visible_frac_cover() {
-        // 横長画像を正方形セルへ: 横は半分だけ見える
+        // Landscape image in a square cell: only half the width is visible
         let (fx, fy) = visible_frac(200.0, 100.0, 50.0, 50.0, 1.0);
         assert!((fx - 0.5).abs() < 1e-6 && (fy - 1.0).abs() < 1e-6);
     }

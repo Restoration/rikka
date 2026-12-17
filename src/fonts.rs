@@ -1,4 +1,4 @@
-//! 日本語フォントの読み込み (egui 既定フォントは CJK を含まないため)
+//! Loads a Japanese font (egui's default fonts have no CJK glyphs)
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ fn candidates() -> Vec<PathBuf> {
 
 pub fn setup(ctx: &egui::Context) {
     let Some(bytes) = candidates().into_iter().find_map(|p| std::fs::read(p).ok()) else {
-        eprintln!("warning: 日本語フォントが見つかりません (RIKKA_CJK_FONT で指定できます)");
+        eprintln!("warning: no Japanese font found; Japanese text will not render (set RIKKA_CJK_FONT to a font file)");
         return;
     };
     let mut fonts = FontDefinitions::default();

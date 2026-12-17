@@ -1,11 +1,11 @@
-//! レイアウトを「縦横分割の木」で表現する。
-//! 葉 (Leaf) がセルで、深さ優先の出現順がセル番号になる。
+//! A layout is a tree of horizontal and vertical splits.
+//! Leaves are cells, numbered in depth-first order.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dir {
-    /// 子を横に並べる (仕切りは縦線)
+    /// Children side by side (dividers are vertical lines)
     Row,
-    /// 子を縦に積む (仕切りは横線)
+    /// Children stacked vertically (dividers are horizontal lines)
     Col,
 }
 
@@ -36,17 +36,17 @@ impl R {
     }
 }
 
-/// 分割の境目 (ドラッグで比率を変えられる)
+/// Boundary between two children of a split (drag it to change the ratio)
 #[derive(Clone, Debug)]
 pub struct Divider {
-    /// ルートから分割ノードまでの子インデックス列
+    /// Child indices from the root down to the split node
     pub path: Vec<usize>,
-    /// children[index] と children[index + 1] の間
+    /// Between children[index] and children[index + 1]
     pub index: usize,
     pub dir: Dir,
-    /// 隙間の矩形 (間隔0なら幅0)
+    /// Rectangle of the gap (zero width when spacing is 0)
     pub rect: R,
-    /// 分割方向の、隙間を除いた有効長
+    /// Usable length along the split direction, excluding gaps
     pub avail: f32,
 }
 
@@ -120,7 +120,7 @@ impl Node {
         }
     }
 
-    /// 仕切りを delta (有効長に対する割合) だけ動かす
+    /// Move a divider by delta (a fraction of the usable length)
     pub fn drag_divider(&mut self, path: &[usize], index: usize, delta: f32) {
         if let Node::Split { ratios, .. } = self.node_at_mut(path) {
             let sum: f32 = ratios.iter().sum::<f32>().max(1e-6);
@@ -151,7 +151,7 @@ mod tests {
         let c = g.compute(R::new(0.0, 0.0, 110.0, 110.0), 10.0);
         assert_eq!(c.cells.len(), 4);
         assert_eq!(c.cells[3], R::new(60.0, 60.0, 50.0, 50.0));
-        // 縦方向1本 + 各行の横方向1本ずつ
+        // One along the vertical axis plus one inside each row
         assert_eq!(c.dividers.len(), 3);
     }
 

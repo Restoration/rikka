@@ -2,7 +2,7 @@
 name = "rikka"
 version = "0.1.0"
 edition = "2024"
-description = "シンプルな写真コラージュエディタ"
+description = "A simple photo collage editor"
 license = "MIT"
 
 [dependencies]

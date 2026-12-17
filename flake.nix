@@ -1,5 +1,5 @@
 {
-  description = "Rikka - シンプルな写真コラージュエディタ";
+  description = "Rikka - a simple photo collage editor";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -8,7 +8,7 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      # winit / glutin / glow が実行時に dlopen するライブラリ
+      # Libraries that winit / glutin / glow dlopen at runtime
       runtimeLibs = pkgs: with pkgs; [
         libGL
         libxkbcommon
@@ -37,7 +37,7 @@
             (pkgs.makeDesktopItem {
               name = "rikka";
               desktopName = "Rikka";
-              comment = "シンプルな写真コラージュエディタ";
+              comment = "Simple photo collage editor";
               exec = "rikka %F";
               icon = "rikka";
               categories = [ "Graphics" "Photography" ];
@@ -57,7 +57,7 @@
           '';
 
           meta = {
-            description = "シンプルな写真コラージュエディタ";
+            description = "Simple photo collage editor";
             license = pkgs.lib.licenses.mit;
             mainProgram = "rikka";
           };

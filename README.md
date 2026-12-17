@@ -2,82 +2,93 @@
 
 # Rikka (六花)
 
-Rust (egui + tiny-skia) 製のシンプルな写真コラージュエディタ。
-テンプレートを選んで写真を並べ、位置や枠を調整して PNG / JPEG に書き出す。
+A simple photo collage editor written in Rust (egui + tiny-skia).
+Pick a template, drop in your photos, adjust positions and borders, and export to PNG or JPEG.
 
-![Rikka のスクリーンショット](docs/screenshot.png)
+![Screenshot of Rikka](docs/screenshot.png)
 
-## 機能
+## Features
 
-- 1〜9 枚用のレイアウトテンプレート。セルの境界はドラッグで自由に変えられる
-- 写真の追加はファイル選択、ドラッグ&ドロップ、起動引数のいずれでも可能
+- Layout templates for 1 to 9 photos. Cell boundaries can be dragged freely
+- Add photos with the file picker, drag and drop, or command-line arguments
   (JPEG / PNG / WebP / GIF / BMP / TIFF)
-- セル内での位置調整とズーム、セル同士の入れ替え
-- キャンバスの比率 (1:1、4:5、3:4、2:3、9:16、4:3、3:2、16:9)、間隔、余白、角丸、背景色
-- 元の画像から高品質に縮小して書き出し (PNG / JPEG、長辺のピクセル数を指定)
-- Undo / Redo
+- Pan and zoom inside a cell, and swap cells with each other
+- Canvas aspect ratio (1:1, 4:5, 3:4, 2:3, 9:16, 4:3, 3:2, 16:9), spacing, margin, corner rounding, and background color
+- High-quality export downscaled from the original images (PNG / JPEG, with a chosen long-side pixel size)
+- Undo / redo
+- English and Japanese UI
 
-## 実行
+## Running
 
-[Nix](https://nixos.org/) (flakes 有効) が必要。
+Requires [Nix](https://nixos.org/) with flakes enabled.
 
 ```sh
-nix run .                          # 起動
-nix run . -- 写真1.jpg 写真2.jpg   # 起動引数で写真を読み込む
+nix run .                          # launch
+nix run . -- photo1.jpg photo2.jpg # load photos given as arguments
 nix build                          # ./result/bin/rikka
-nix develop -c cargo run           # 開発
+nix develop -c cargo run           # development
 ```
 
-`nix profile install .` などでインストールすると、アプリ一覧に Rikka がアイコン付きで登録される。
+Installing it, for example with `nix profile install .`, adds Rikka to your application launcher with its icon.
 
-## 操作
+## Usage
 
-### 写真一覧 (左)
+### Photo list (left)
 
-| 操作 | 動作 |
+| Action | Result |
 | --- | --- |
-| 「＋ 追加」/ ファイルをドロップ | 写真を追加し、空いているセルに順に配置 |
-| サムネイルをクリック | 選択中のセル (なければ最初の空セル) に配置 |
-| ホバーで出る × / 右クリック →「一覧から削除」 | 写真を一覧から削除 (使っていたセルは空になる) |
+| "+ Add" / drop files | Add photos and place them in empty cells in order |
+| Click a thumbnail | Place it in the selected cell (or the first empty cell if none is selected) |
+| × shown on hover / right-click → "Remove from list" | Remove the photo from the list (cells that used it become empty) |
 
-### キャンバス (中央)
+### Canvas (center)
 
-| 操作 | 動作 |
+| Action | Result |
 | --- | --- |
-| 空セルをクリック | ファイルを選んでそのセルに配置 |
-| セルをクリック | セルを選択 |
-| セル内でドラッグ | 写真の位置調整 |
-| セルの外へドラッグ | 別のセルと入れ替え |
-| ホイール / ピンチ | ズーム |
-| 境界をドラッグ | セルのサイズ変更 |
-| ホバーで出る右上の × / `Delete` / `Backspace` | セルから写真を外す (一覧には残る) |
+| Click an empty cell | Choose a file and place it in that cell |
+| Click a cell | Select the cell |
+| Drag inside a cell | Move the photo within the cell |
+| Drag out of a cell | Swap with another cell |
+| Wheel / pinch | Zoom |
+| Drag a boundary | Resize cells |
+| × shown at the top right on hover / `Delete` / `Backspace` | Remove the photo from the cell (it stays in the list) |
 
-### その他
+### Other
 
-| 操作 | 動作 |
+| Action | Result |
 | --- | --- |
-| `Ctrl+Z` | 元に戻す |
-| `Ctrl+Shift+Z` / `Ctrl+Y` | やり直す |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 
-元に戻す / やり直すは画面左下のボタンでもできる。
-右パネルではキャンバスの設定、選択中のセルの調整、書き出しを行う。
+Undo and redo are also available as buttons at the bottom left.
+The right panel holds the canvas settings, adjustments for the selected cell, and export.
 
-## Linux での表示バックエンド
+## Language
 
-ファイルのドラッグ&ドロップを受け取るため、X11 (XWayland) が使える環境では X11 で起動する
-(winit 0.30 の Wayland バックエンドがファイルのドロップに未対応のため)。
-`RIKKA_BACKEND=wayland` を付けるとネイティブ Wayland で起動するが、その場合ドロップは使えない。
+The UI is in English by default. Use the selector at the bottom right to switch between English and
+日本語 (Japanese). The choice is saved to `$XDG_CONFIG_HOME/rikka/lang` (usually `~/.config/rikka/lang`)
+and restored on the next launch. Setting `RIKKA_LANG=en` or `RIKKA_LANG=ja` overrides the saved choice.
 
-## 構成
+Japanese text needs a CJK font. The Nix package bundles one; otherwise it is found with `fc-match`,
+or you can point `RIKKA_CJK_FONT` at a font file.
 
-- `src/layout.rs` レイアウト = 縦横分割の木。セル矩形と仕切りを計算
-- `src/templates.rs` 1〜9枚用テンプレート
-- `src/doc.rs` 文書モデルと描画 (プレビューと書き出しで共通、書き出しは原寸画像から Lanczos3)
-- `src/app.rs` UI、Undo / Redo の履歴
-- `src/fonts.rs` 日本語フォントの読み込み
-- `src/main.rs` ウィンドウの設定と起動
-- `assets/icon.svg` アイコン (`icon.png` はそこから `rsvg-convert` で書き出したもの)
+## Display backend on Linux
 
-## ライセンス
+To receive file drag and drop, Rikka starts on X11 (XWayland) whenever X11 is available,
+because the Wayland backend of winit 0.30 does not support file drops yet.
+Set `RIKKA_BACKEND=wayland` to run on native Wayland instead; drag and drop will not work in that case.
+
+## Code layout
+
+- `src/layout.rs` Layout as a tree of horizontal and vertical splits; computes cell rectangles and dividers
+- `src/templates.rs` Templates for 1 to 9 photos
+- `src/doc.rs` Document model and rendering (shared by preview and export; export uses Lanczos3 from the full-size images)
+- `src/app.rs` UI and the undo / redo history
+- `src/i18n.rs` UI language and all user-visible strings (English / Japanese)
+- `src/fonts.rs` Loads the Japanese font
+- `src/main.rs` Window setup and startup
+- `assets/icon.svg` Icon (`icon.png` is exported from it with `rsvg-convert`)
+
+## License
 
 [MIT](LICENSE)
