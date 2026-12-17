@@ -608,18 +608,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "collage"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "fast_image_resize",
- "image",
- "rfd",
- "tiny-skia 0.12.0",
- "winit",
-]
-
-[[package]]
 name = "color"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2761,6 +2749,18 @@ dependencies = [
  "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rikka"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "fast_image_resize",
+ "image",
+ "rfd",
+ "tiny-skia 0.12.0",
+ "winit",
 ]
 
 [[package]]

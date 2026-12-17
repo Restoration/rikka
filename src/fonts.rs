@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 fn candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(p) = std::env::var_os("COLLAGE_CJK_FONT") {
+    if let Some(p) = std::env::var_os("RIKKA_CJK_FONT") {
         v.push(PathBuf::from(p));
     }
     if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", "sans:lang=ja"]).output() {
@@ -19,7 +19,7 @@ fn candidates() -> Vec<PathBuf> {
 
 pub fn setup(ctx: &egui::Context) {
     let Some(bytes) = candidates().into_iter().find_map(|p| std::fs::read(p).ok()) else {
-        eprintln!("warning: 日本語フォントが見つかりません (COLLAGE_CJK_FONT で指定できます)");
+        eprintln!("warning: 日本語フォントが見つかりません (RIKKA_CJK_FONT で指定できます)");
         return;
     };
     let mut fonts = FontDefinitions::default();

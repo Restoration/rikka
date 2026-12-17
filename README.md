@@ -1,9 +1,11 @@
-# Collage
+<img src="assets/icon.svg" alt="" width="96" align="right">
+
+# Rikka (六花)
 
 Rust (egui + tiny-skia) 製のシンプルな写真コラージュエディタ。
 テンプレートを選んで写真を並べ、位置や枠を調整して PNG / JPEG に書き出す。
 
-![Collage のスクリーンショット](docs/screenshot.png)
+![Rikka のスクリーンショット](docs/screenshot.png)
 
 ## 機能
 
@@ -22,9 +24,11 @@ Rust (egui + tiny-skia) 製のシンプルな写真コラージュエディタ�
 ```sh
 nix run .                          # 起動
 nix run . -- 写真1.jpg 写真2.jpg   # 起動引数で写真を読み込む
-nix build                          # ./result/bin/collage
+nix build                          # ./result/bin/rikka
 nix develop -c cargo run           # 開発
 ```
+
+`nix profile install .` などでインストールすると、アプリ一覧に Rikka がアイコン付きで登録される。
 
 ## 操作
 
@@ -62,7 +66,7 @@ nix develop -c cargo run           # 開発
 
 ファイルのドラッグ&ドロップを受け取るため、X11 (XWayland) が使える環境では X11 で起動する
 (winit 0.30 の Wayland バックエンドがファイルのドロップに未対応のため)。
-`COLLAGE_BACKEND=wayland` を付けるとネイティブ Wayland で起動するが、その場合ドロップは使えない。
+`RIKKA_BACKEND=wayland` を付けるとネイティブ Wayland で起動するが、その場合ドロップは使えない。
 
 ## 構成
 
@@ -72,3 +76,8 @@ nix develop -c cargo run           # 開発
 - `src/app.rs` UI、Undo / Redo の履歴
 - `src/fonts.rs` 日本語フォントの読み込み
 - `src/main.rs` ウィンドウの設定と起動
+- `assets/icon.svg` アイコン (`icon.png` はそこから `rsvg-convert` で書き出したもの)
+
+## ライセンス
+
+[MIT](LICENSE)

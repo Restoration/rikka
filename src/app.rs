@@ -106,7 +106,7 @@ pub struct App {
     export_format: Format,
     jpeg_quality: u8,
 
-    /// デバッグ用: COLLAGE_SCREENSHOT=path で起動後に画面を保存して終了
+    /// デバッグ用: RIKKA_SCREENSHOT=path で起動後に画面を保存して終了
     screenshot: Option<PathBuf>,
     frames: u32,
 }
@@ -147,7 +147,7 @@ impl App {
             export_long: 3000,
             export_format: Format::Png,
             jpeg_quality: 92,
-            screenshot: std::env::var_os("COLLAGE_SCREENSHOT").map(PathBuf::from),
+            screenshot: std::env::var_os("RIKKA_SCREENSHOT").map(PathBuf::from),
             frames: 0,
         };
         // 起動引数で渡された写真を読み込む

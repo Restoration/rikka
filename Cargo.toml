@@ -1,7 +1,9 @@
 [package]
-name = "collage"
+name = "rikka"
 version = "0.1.0"
 edition = "2024"
+description = "シンプルな写真コラージュエディタ"
+license = "MIT"
 
 [dependencies]
 eframe = "0.38"
